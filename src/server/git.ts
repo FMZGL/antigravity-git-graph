@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,9 +50,10 @@ export async function resolveGitTopLevel(dirPath: string): Promise<string | null
 
 export async function getCurrentBranchAndHead(
   repoPath: string
-): Promise<{ currentBranch: string | null; headHash: string | null }> {
+): Promise<{ currentBranch: string | null; headHash: string | null; isDetachedHead: boolean }> {
   let headHash: string | null = null;
   let currentBranch: string | null = null;
+  let isDetachedHead = false;
   try {
     headHash = (await runGit(repoPath, ['rev-parse', 'HEAD'])).trim() || null;
   } catch {
@@ -61,10 +63,77 @@ export async function getCurrentBranchAndHead(
     currentBranch = (await runGit(repoPath, ['symbolic-ref', '--short', 'HEAD'])).trim() || null;
   } catch {
     if (headHash) {
-      currentBranch = `HEAD (${headHash.slice(0, 7)})`;
+      isDetachedHead = true;
     }
   }
-  return { currentBranch, headHash };
+  return { currentBranch, headHash, isDetachedHead };
+}
+
+export async function getRepoFingerprint(repoPath: string): Promise<{
+  currentBranch: string | null;
+  headHash: string | null;
+  isDetachedHead: boolean;
+  uncommittedCount: number;
+  fingerprint: string;
+}> {
+  const [headInfo, refsOut, statusOut] = await Promise.all([
+    getCurrentBranchAndHead(repoPath),
+    runGit(repoPath, ['show-ref', '--heads', '--tags']).catch(() => ''),
+    runGit(repoPath, ['status', '--porcelain=v1', '-uall']).catch(() => ''),
+  ]);
+
+  let uncommittedCount = 0;
+  const dirtyStats: string[] = [];
+  const statusLines = statusOut.split(/\r?\n/);
+
+  for (const line of statusLines) {
+    if (line.length < 4) continue;
+    const x = line[0];
+    const y = line[1];
+    if (x === '?' && y === '?') {
+      uncommittedCount++;
+    } else {
+      if (x !== ' ' && x !== '?') uncommittedCount++;
+      if (y !== ' ' && y !== '?') uncommittedCount++;
+    }
+
+    if (dirtyStats.length < 50) {
+      let relPath = line.slice(3);
+      if (relPath.includes(' -> ')) {
+        relPath = relPath.split(' -> ').pop() ?? relPath;
+      }
+      try {
+        const fullPath = path.join(repoPath, relPath);
+        const st = fs.statSync(fullPath);
+        dirtyStats.push(`${relPath}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+      } catch {
+        dirtyStats.push(`${relPath}:missing`);
+      }
+    }
+  }
+
+  const hash = crypto.createHash('sha1');
+  hash.update(repoPath);
+  hash.update('\0');
+  hash.update(headInfo.currentBranch ?? '');
+  hash.update('\0');
+  hash.update(headInfo.headHash ?? '');
+  hash.update('\0');
+  hash.update(headInfo.isDetachedHead ? 'detached' : 'branch');
+  hash.update('\0');
+  hash.update(refsOut);
+  hash.update('\0');
+  hash.update(statusOut);
+  hash.update('\0');
+  hash.update(dirtyStats.join('|'));
+
+  return {
+    currentBranch: headInfo.currentBranch,
+    headHash: headInfo.headHash,
+    isDetachedHead: headInfo.isDetachedHead,
+    uncommittedCount,
+    fingerprint: hash.digest('hex'),
+  };
 }
 
 export async function getBranches(repoPath: string): Promise<BranchInfo[]> {

@@ -1,26 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { RepoEntry } from '../shared/types.js';
 
-export interface PersistedState {
-  scanRoots: string[];
-  customRepos: string[];
-  lastRepo: string | null;
+export interface ActiveWorkspaceRecord {
+  conversationId: string | null;
+  workspacePaths: string[];
+  cwd: string | null;
+  source: string;
+  updatedAt: number;
 }
-
-const DEFAULT_SCAN_ROOTS: string[] = [];
-const IGNORED_DIRS = new Set([
-  'node_modules',
-  '.git',
-  '.venv',
-  'venv',
-  'dist',
-  'build',
-  'target',
-  '.next',
-  '.cache',
-  '__pycache__',
-]);
 
 export function normalizeFsPath(p: string): string {
   const resolved = path.resolve(p);
@@ -36,161 +23,83 @@ export function sameFsPath(a: string, b: string): boolean {
   return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb;
 }
 
-export class StateStore {
-  private filePath: string;
-  private state: PersistedState;
+export function dedupeFsPaths(paths: string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of paths) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const normalized = normalizeFsPath(trimmed);
+    const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(normalized);
+    }
+  }
+  return result;
+}
+
+export class WorkspaceContextStore {
+  private readonly filePath: string;
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
-    this.filePath = path.join(dataDir, 'state.json');
-    this.state = this.load();
+    this.filePath = path.join(dataDir, 'active-workspace.json');
   }
 
-  private load(): PersistedState {
+  readActiveWorkspace(): ActiveWorkspaceRecord | null {
     try {
-      if (fs.existsSync(this.filePath)) {
-        const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as Partial<PersistedState>;
-        return {
-          scanRoots: Array.isArray(raw.scanRoots) ? raw.scanRoots : [...DEFAULT_SCAN_ROOTS],
-          customRepos: Array.isArray(raw.customRepos) ? raw.customRepos : [],
-          lastRepo: typeof raw.lastRepo === 'string' ? raw.lastRepo : null,
-        };
+      if (!fs.existsSync(this.filePath)) return null;
+      const raw = JSON.parse(fs.readFileSync(this.filePath, 'utf-8')) as Partial<ActiveWorkspaceRecord>;
+      const workspacePaths = Array.isArray(raw.workspacePaths)
+        ? dedupeFsPaths(raw.workspacePaths.filter((p): p is string => typeof p === 'string'))
+        : [];
+      const cwd = typeof raw.cwd === 'string' && raw.cwd.trim() ? normalizeFsPath(raw.cwd.trim()) : null;
+      if (workspacePaths.length === 0 && cwd) {
+        workspacePaths.push(cwd);
       }
+      if (workspacePaths.length === 0) return null;
+      return {
+        conversationId: typeof raw.conversationId === 'string' ? raw.conversationId : null,
+        workspacePaths,
+        cwd,
+        source: typeof raw.source === 'string' ? raw.source : 'unknown',
+        updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0,
+      };
     } catch {
-      // Fallback to defaults if corrupted
-    }
-    return {
-      scanRoots: [...DEFAULT_SCAN_ROOTS],
-      customRepos: [],
-      lastRepo: null,
-    };
-  }
-
-  private save(): void {
-    try {
-      fs.writeFileSync(this.filePath, JSON.stringify(this.state, null, 2), 'utf-8');
-    } catch {
-      // Ignore write failures
+      return null;
     }
   }
 
-  getScanRoots(): string[] {
-    return [...this.state.scanRoots];
-  }
+  recordWorkspace(paths: string[], source: string): void {
+    const workspacePaths = dedupeFsPaths(paths);
+    if (workspacePaths.length === 0) return;
 
-  getLastRepo(): string | null {
-    return this.state.lastRepo;
-  }
-
-  setLastRepo(repoPath: string): void {
-    const normalized = normalizeFsPath(repoPath);
-    if (this.state.lastRepo && sameFsPath(this.state.lastRepo, normalized)) return;
-    this.state.lastRepo = normalized;
-    this.save();
-  }
-
-  addScanRoot(dirPath: string): string[] {
-    const normalized = normalizeFsPath(dirPath);
-    if (!this.state.scanRoots.some((r) => sameFsPath(r, normalized))) {
-      this.state.scanRoots.push(normalized);
-      this.save();
-    }
-    return this.getScanRoots();
-  }
-
-  removeScanRoot(dirPath: string): string[] {
-    this.state.scanRoots = this.state.scanRoots.filter((r) => !sameFsPath(r, dirPath));
-    this.save();
-    return this.getScanRoots();
-  }
-
-  addCustomRepo(repoPath: string): void {
-    const normalized = normalizeFsPath(repoPath);
-    if (!this.state.customRepos.some((r) => sameFsPath(r, normalized))) {
-      this.state.customRepos.push(normalized);
-      this.save();
-    }
-  }
-
-  discoverRepos(workspaceRepoPath: string | null): RepoEntry[] {
-    const found: RepoEntry[] = [];
-    const seen = new Set<string>();
-
-    const pushRepo = (dirPath: string, isWorkspace = false) => {
-      const normalized = normalizeFsPath(dirPath);
-      const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
-      if (seen.has(key)) {
-        if (isWorkspace) {
-          const existing = found.find((r) => sameFsPath(r.path, normalized));
-          if (existing) existing.isWorkspace = true;
-        }
-        return;
-      }
-      if (!hasGitDir(normalized)) return;
-      seen.add(key);
-      found.push({
-        name: path.basename(normalized) || normalized,
-        path: normalized,
-        isWorkspace,
-      });
+    const existing = this.readActiveWorkspace();
+    const record: ActiveWorkspaceRecord = {
+      conversationId: existing?.conversationId ?? null,
+      workspacePaths,
+      cwd: workspacePaths[0],
+      source,
+      updatedAt: Date.now(),
     };
 
-    if (workspaceRepoPath) {
-      pushRepo(workspaceRepoPath, true);
-    }
-
-    for (const custom of this.state.customRepos) {
-      pushRepo(custom, false);
-    }
-
-    for (const root of this.state.scanRoots) {
-      if (!fs.existsSync(root)) continue;
-      if (hasGitDir(root)) {
-        pushRepo(root, false);
-        continue;
+    const serialized = JSON.stringify(record, null, 2);
+    const tmpFile = `${this.filePath}.tmp.${process.pid}`;
+    try {
+      fs.writeFileSync(tmpFile, serialized, 'utf-8');
+      fs.renameSync(tmpFile, this.filePath);
+    } catch {
+      try {
+        fs.writeFileSync(this.filePath, serialized, 'utf-8');
+      } catch {
+        // Ignore write failures
       }
-      scanDirectoryForGitRepos(root, 2, (repoDir) => pushRepo(repoDir, false));
-    }
-
-    // Keep workspace repo first, then sort alphabetically
-    found.sort((a, b) => {
-      if (a.isWorkspace && !b.isWorkspace) return -1;
-      if (!a.isWorkspace && b.isWorkspace) return 1;
-      return a.name.localeCompare(b.name);
-    });
-
-    return found;
-  }
-}
-
-function hasGitDir(dirPath: string): boolean {
-  try {
-    return fs.existsSync(path.join(dirPath, '.git'));
-  } catch {
-    return false;
-  }
-}
-
-function scanDirectoryForGitRepos(
-  dir: string,
-  maxDepth: number,
-  onRepo: (repoDir: string) => void
-): void {
-  if (maxDepth <= 0) return;
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (entry.name.startsWith('.') || IGNORED_DIRS.has(entry.name)) continue;
-    const childPath = path.join(dir, entry.name);
-    if (hasGitDir(childPath)) {
-      onRepo(childPath);
-    } else if (maxDepth > 1) {
-      scanDirectoryForGitRepos(childPath, maxDepth - 1, onRepo);
+      try {
+        if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+      } catch {
+        // Ignore cleanup errors
+      }
     }
   }
 }

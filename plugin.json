@@ -1,11 +1,11 @@
 {
   "name": "git-graph",
   "displayName": "Git Graph",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": "zhangtf",
   "homepage": "https://github.com/FMZGL/antigravity-git-graph",
   "repository": "https://github.com/FMZGL/antigravity-git-graph",
-  "description": "Read-only interactive Git branch DAG graph and Commit Diff reviewer for the Antigravity side pane, with Unified/Split diffs and one-click chat context attachment.",
+  "description": "Read-only interactive Git Graph & Diff viewer for the Antigravity side pane, automatically synced with your active conversation workspace and current branch.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开当前项目的 Git Graph 查看分支和提交历史",

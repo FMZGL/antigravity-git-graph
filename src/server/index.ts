@@ -10,18 +10,18 @@ import {
   ReadResourceRequestSchema,
   RootsListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
-import type { GraphPayload } from '../shared/types.js';
+import type { GraphPayload, RepoEntry, StatusFingerprintResult } from '../shared/types.js';
 import {
   getBranches,
   getCommitDetail,
   getCommits,
-  getCurrentBranchAndHead,
   getFileDiff,
+  getRepoFingerprint,
   getUncommittedDetail,
   getUncommittedSummary,
   resolveGitTopLevel,
 } from './git.js';
-import { normalizeFsPath, sameFsPath, StateStore } from './state.js';
+import { dedupeFsPaths, normalizeFsPath, sameFsPath, WorkspaceContextStore } from './state.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,13 +52,13 @@ function uriToFsPath(uri: string): string | null {
   }
 }
 
-const store = new StateStore(getDataDir());
-let cachedWorkspaceRoot: string | null = null;
+const workspaceStore = new WorkspaceContextStore(getDataDir());
+let cachedMcpRoots: string[] = [];
 
 const server = new Server(
   {
     name: 'git-graph',
-    version: '1.0.0',
+    version: '1.1.0',
   },
   {
     capabilities: {
@@ -68,22 +68,26 @@ const server = new Server(
   }
 );
 
-async function detectWorkspacePath(): Promise<string | null> {
-  // 1. Live MCP roots/list from Antigravity host (only when client advertises roots, with tight timeout)
+async function queryMcpRoots(): Promise<string[]> {
   try {
     const clientCaps = server.getClientCapabilities();
     if (clientCaps?.roots) {
       const res = await Promise.race([
         server.listRoots(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200)),
       ]);
       if (res?.roots && res.roots.length > 0) {
+        const paths: string[] = [];
         for (const root of res.roots) {
           const fsPath = uriToFsPath(root.uri);
           if (fsPath && fs.existsSync(fsPath)) {
-            cachedWorkspaceRoot = fsPath;
-            return fsPath;
+            paths.push(fsPath);
           }
+        }
+        const deduped = dedupeFsPaths(paths);
+        if (deduped.length > 0) {
+          cachedMcpRoots = deduped;
+          return deduped;
         }
       }
     }
@@ -91,163 +95,221 @@ async function detectWorkspacePath(): Promise<string | null> {
     // Host may not support roots/list
   }
 
-  if (cachedWorkspaceRoot && fs.existsSync(cachedWorkspaceRoot)) {
-    return cachedWorkspaceRoot;
-  }
-
-  // 2. Fallback to process.cwd() if it is not inside the plugin installation folder
-  try {
-    const cwd = normalizeFsPath(process.cwd());
-    if (!cwd.toLowerCase().startsWith(PLUGIN_ROOT.toLowerCase())) {
-      return cwd;
-    }
-  } catch {
-    // Ignore
-  }
-
-  return null;
+  return cachedMcpRoots.filter((p) => fs.existsSync(p));
 }
 
 server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
-  cachedWorkspaceRoot = null;
-  await detectWorkspacePath();
+  cachedMcpRoots = [];
+  await queryMcpRoots();
 });
+
+async function resolveConversationWorkspaces(): Promise<{
+  primaryWorkspacePath: string | null;
+  workspacePaths: string[];
+  workspaceRepos: RepoEntry[];
+}> {
+  // 1. Prefer live Antigravity conversation workspace recorded by plugin hooks or open_git_graph
+  const hookRecord = workspaceStore.readActiveWorkspace();
+  let workspacePaths = (hookRecord?.workspacePaths ?? []).filter((p) => fs.existsSync(p));
+
+  // 2. Fallback to MCP roots/list if host exposes roots and no hook record exists yet
+  if (workspacePaths.length === 0) {
+    workspacePaths = await queryMcpRoots();
+  }
+
+  const workspaceRepos: RepoEntry[] = [];
+  const seenRepoKeys = new Set<string>();
+
+  for (const wp of workspacePaths) {
+    const top = await resolveGitTopLevel(wp);
+    if (!top) continue;
+    const key = process.platform === 'win32' ? top.toLowerCase() : top;
+    if (seenRepoKeys.has(key)) continue;
+    seenRepoKeys.add(key);
+    workspaceRepos.push({
+      name: path.basename(top) || top,
+      path: top,
+      isWorkspace: true,
+    });
+  }
+
+  return {
+    primaryWorkspacePath: workspacePaths[0] ?? null,
+    workspacePaths,
+    workspaceRepos,
+  };
+}
+
+function emptyPayload(workspacePath: string | null, repos: RepoEntry[]): GraphPayload {
+  return {
+    workspacePath,
+    workspaceIsGit: false,
+    activeRepo: null,
+    currentBranch: null,
+    isDetachedHead: false,
+    headHash: null,
+    repos,
+    branches: [],
+    uncommitted: { stagedCount: 0, unstagedCount: 0, untrackedCount: 0, totalCount: 0 },
+    commits: [],
+    hasMore: false,
+    selectedBranch: '',
+    followCurrentBranch: true,
+    search: '',
+    fingerprint: `empty:${workspacePath ?? 'none'}`,
+  };
+}
 
 async function buildGraphPayload(args: {
   repoPath?: string;
   branch?: string;
+  followCurrentBranch?: boolean;
   search?: string;
   skip?: number;
   limit?: number;
-  fromEntrypoint?: boolean;
+  fromAgentOpen?: boolean;
 }): Promise<GraphPayload> {
-  const workspacePath = await detectWorkspacePath();
-  const workspaceGitRoot = workspacePath ? await resolveGitTopLevel(workspacePath) : null;
-  const workspaceIsGit = Boolean(workspaceGitRoot);
+  const explicitRepoPath = typeof args.repoPath === 'string' && args.repoPath.trim() ? args.repoPath.trim() : null;
 
-  // Explicit repoPath wins (e.g. agent passes current project path, or user switches repo in dropdown)
+  // When the Agent explicitly invokes open_git_graph(repoPath) in conversation, sync it to active-workspace.json
+  if (args.fromAgentOpen && explicitRepoPath && fs.existsSync(explicitRepoPath)) {
+    const existing = workspaceStore.readActiveWorkspace();
+    const existingPaths = existing?.workspacePaths ?? [];
+    const alreadyPrimary = existingPaths.length > 0 && sameFsPath(existingPaths[0], explicitRepoPath);
+    if (!alreadyPrimary) {
+      const inExisting = existingPaths.some((p) => sameFsPath(p, explicitRepoPath));
+      const nextPaths = inExisting
+        ? [explicitRepoPath, ...existingPaths.filter((p) => !sameFsPath(p, explicitRepoPath))]
+        : [explicitRepoPath];
+      workspaceStore.recordWorkspace(nextPaths, 'open_git_graph');
+    }
+  }
+
+  const { primaryWorkspacePath, workspaceRepos } = await resolveConversationWorkspaces();
+
   let targetRepoPath: string | null = null;
-  if (args.repoPath && args.repoPath.trim()) {
-    const resolved = await resolveGitTopLevel(args.repoPath.trim());
+  let effectiveWorkspacePath: string | null = primaryWorkspacePath;
+
+  if (explicitRepoPath) {
+    const normalizedExplicit = normalizeFsPath(explicitRepoPath);
+    const resolved = await resolveGitTopLevel(normalizedExplicit);
     if (resolved) {
       targetRepoPath = resolved;
-      store.setLastRepo(resolved);
+      if (!effectiveWorkspacePath) {
+        effectiveWorkspacePath = normalizedExplicit;
+      }
     } else {
-      // User/agent explicitly asked for a non-git directory (e.g. current conversation directory User/)
-      const repos = store.discoverRepos(workspaceGitRoot);
-      return {
-        workspacePath: normalizeFsPath(args.repoPath.trim()),
-        workspaceIsGit: false,
-        activeRepo: null,
-        currentBranch: null,
-        headHash: null,
-        repos,
-        scanRoots: store.getScanRoots(),
-        branches: [],
-        uncommitted: { stagedCount: 0, unstagedCount: 0, untrackedCount: 0, totalCount: 0 },
-        commits: [],
-        hasMore: false,
-        selectedBranch: '',
-        search: '',
-      };
+      return emptyPayload(normalizedExplicit, workspaceRepos);
     }
-  } else if (workspaceGitRoot) {
-    // Default strictly to the active Antigravity conversation workspace when it is a Git repo
-    targetRepoPath = workspaceGitRoot;
-    store.setLastRepo(workspaceGitRoot);
-  } else if (workspacePath && args.fromEntrypoint) {
-    // Active conversation workspace exists but is NOT a Git repo — show honest state + repo switcher!
-    const repos = store.discoverRepos(null);
-    return {
-      workspacePath,
-      workspaceIsGit: false,
-      activeRepo: null,
-      currentBranch: null,
-      headHash: null,
-      repos,
-      scanRoots: store.getScanRoots(),
-      branches: [],
-      uncommitted: { stagedCount: 0, unstagedCount: 0, untrackedCount: 0, totalCount: 0 },
-      commits: [],
-      hasMore: false,
-      selectedBranch: '',
-      search: '',
-    };
+  } else if (workspaceRepos.length > 0) {
+    targetRepoPath = workspaceRepos[0].path;
   } else {
-    const last = store.getLastRepo();
-    if (last && (await resolveGitTopLevel(last))) {
-      targetRepoPath = await resolveGitTopLevel(last);
-    }
+    return emptyPayload(primaryWorkspacePath, []);
   }
 
-  const repos = store.discoverRepos(workspaceGitRoot);
-
-  if (!targetRepoPath && repos.length > 0) {
-    targetRepoPath = repos[0].path;
-  }
-
-  if (!targetRepoPath) {
-    return {
-      workspacePath,
-      workspaceIsGit: false,
-      activeRepo: null,
-      currentBranch: null,
-      headHash: null,
-      repos,
-      scanRoots: store.getScanRoots(),
-      branches: [],
-      uncommitted: { stagedCount: 0, unstagedCount: 0, untrackedCount: 0, totalCount: 0 },
-      commits: [],
-      hasMore: false,
-      selectedBranch: '',
-      search: '',
-    };
-  }
-
-  // Ensure activeRepo appears in repos list
+  // Ensure targetRepoPath is listed in repos (for multi-workspace selector when > 1)
+  const repos = [...workspaceRepos];
   if (!repos.some((r) => sameFsPath(r.path, targetRepoPath!))) {
     repos.unshift({
       name: path.basename(targetRepoPath) || targetRepoPath,
       path: targetRepoPath,
-      isWorkspace: workspaceGitRoot ? sameFsPath(workspaceGitRoot, targetRepoPath) : false,
+      isWorkspace: true,
     });
   }
 
   const activeRepo = repos.find((r) => sameFsPath(r.path, targetRepoPath!)) ?? {
-    name: path.basename(targetRepoPath),
+    name: path.basename(targetRepoPath) || targetRepoPath,
     path: targetRepoPath,
-    isWorkspace: workspaceGitRoot ? sameFsPath(workspaceGitRoot, targetRepoPath) : false,
+    isWorkspace: true,
   };
 
-  const selectedBranch = (args.branch ?? '').trim();
-  const search = (args.search ?? '').trim();
-
-  const [{ currentBranch, headHash }, branches, uncommitted, commitResult] = await Promise.all([
-    getCurrentBranchAndHead(targetRepoPath),
+  // First resolve current branch + fingerprint, then query commits for the effective branch
+  const [fpInfo, branches, uncommitted] = await Promise.all([
+    getRepoFingerprint(targetRepoPath),
     getBranches(targetRepoPath),
     getUncommittedSummary(targetRepoPath),
-    getCommits(targetRepoPath, {
-      branch: selectedBranch,
-      search,
-      skip: args.skip ?? 0,
-      limit: args.limit ?? 80,
-    }),
   ]);
 
+  const { currentBranch, headHash, isDetachedHead, fingerprint } = fpInfo;
+  const search = (args.search ?? '').trim();
+
+  // Default strictly to the currently checked-out branch unless user explicitly selected All ('') or another branch
+  let selectedBranch: string;
+  let followCurrentBranch: boolean;
+
+  if (args.followCurrentBranch === true || args.branch === undefined) {
+    selectedBranch = currentBranch ?? (isDetachedHead ? 'HEAD' : '');
+    followCurrentBranch = true;
+  } else {
+    selectedBranch = args.branch.trim();
+    followCurrentBranch =
+      (Boolean(currentBranch) && selectedBranch === currentBranch) ||
+      (isDetachedHead && selectedBranch === 'HEAD');
+  }
+
+  const commitResult = await getCommits(targetRepoPath, {
+    branch: selectedBranch,
+    search,
+    skip: args.skip ?? 0,
+    limit: args.limit ?? 80,
+  });
+
   return {
-    workspacePath,
-    workspaceIsGit,
+    workspacePath: effectiveWorkspacePath,
+    workspaceIsGit: true,
     activeRepo,
     currentBranch,
+    isDetachedHead,
     headHash,
     repos,
-    scanRoots: store.getScanRoots(),
     branches,
     uncommitted,
     commits: commitResult.commits,
     hasMore: commitResult.hasMore,
     selectedBranch,
+    followCurrentBranch,
     search,
+    fingerprint,
+  };
+}
+
+async function buildStatusFingerprint(requestedRepoPath?: string): Promise<StatusFingerprintResult> {
+  const { primaryWorkspacePath, workspaceRepos } = await resolveConversationWorkspaces();
+
+  let activeRepoPath: string | null = null;
+  if (requestedRepoPath && workspaceRepos.some((r) => sameFsPath(r.path, requestedRepoPath))) {
+    // Keep user's selection within a multi-workspace conversation
+    activeRepoPath = workspaceRepos.find((r) => sameFsPath(r.path, requestedRepoPath))!.path;
+  } else if (workspaceRepos.length > 0) {
+    // Automatically switch when active Antigravity conversation switches to another repo
+    activeRepoPath = workspaceRepos[0].path;
+  }
+
+  if (!activeRepoPath) {
+    return {
+      workspacePath: primaryWorkspacePath,
+      workspaceIsGit: false,
+      activeRepoPath: null,
+      currentBranch: null,
+      isDetachedHead: false,
+      headHash: null,
+      uncommittedCount: 0,
+      fingerprint: `empty:${primaryWorkspacePath ?? 'none'}`,
+      workspaceRepos: [],
+    };
+  }
+
+  const fp = await getRepoFingerprint(activeRepoPath);
+  return {
+    workspacePath: primaryWorkspacePath,
+    workspaceIsGit: true,
+    activeRepoPath,
+    currentBranch: fp.currentBranch,
+    isDetachedHead: fp.isDetachedHead,
+    headHash: fp.headHash,
+    uncommittedCount: fp.uncommittedCount,
+    fingerprint: fp.fingerprint,
+    workspaceRepos,
   };
 }
 
@@ -298,18 +360,19 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
         name: 'open_git_graph',
         title: 'Git Graph',
         description:
-          'Open the read-only Git Graph side pane for the current workspace (or a specified Git repository path) to inspect branches, commit DAG history, uncommitted changes, and file diffs.',
+          'Open the read-only Git Graph side pane bound to the active Antigravity conversation workspace and its currently checked-out branch, to inspect commit history, uncommitted changes, and file diffs.',
         inputSchema: {
           type: 'object',
           properties: {
             repoPath: {
               type: 'string',
               description:
-                'Optional absolute path to the current project workspace or Git repository. Omit to auto-detect the active Antigravity workspace.',
+                'Optional absolute path to the current conversation workspace. Omit to auto-detect from the active Antigravity conversation.',
             },
             branch: {
               type: 'string',
-              description: 'Optional branch name to filter commits (omit for all branches).',
+              description:
+                'Optional branch name to filter commits. Omit to automatically match the currently checked-out branch; pass empty string "" for all branches.',
             },
             search: {
               type: 'string',
@@ -340,9 +403,27 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           properties: {
             repoPath: { type: 'string' },
             branch: { type: 'string' },
+            followCurrentBranch: { type: 'boolean' },
             search: { type: 'string' },
             skip: { type: 'number' },
             limit: { type: 'number' },
+          },
+        },
+        _meta: {
+          ui: {
+            visibility: ['app'],
+          },
+        },
+      },
+      {
+        name: 'git_get_status_fingerprint',
+        title: 'Check Repository Fingerprint',
+        description:
+          'App-only lightweight tool to detect active workspace, branch, HEAD, or uncommitted file changes for silent auto-refresh.',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            repoPath: { type: 'string' },
           },
         },
         _meta: {
@@ -410,27 +491,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
           },
         },
       },
-      {
-        name: 'git_manage_repos',
-        title: 'Manage Scan Roots and Repositories',
-        description: 'App-only tool to add/remove repository scan directories or custom repo paths.',
-        inputSchema: {
-          type: 'object',
-          required: ['action'],
-          properties: {
-            action: {
-              type: 'string',
-              enum: ['list', 'add_scan_root', 'remove_scan_root', 'add_repo'],
-            },
-            path: { type: 'string' },
-          },
-        },
-        _meta: {
-          ui: {
-            visibility: ['app'],
-          },
-        },
-      },
     ],
   };
 });
@@ -444,15 +504,17 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const payload = await buildGraphPayload({
         repoPath: typeof args.repoPath === 'string' ? args.repoPath : undefined,
         branch: typeof args.branch === 'string' ? args.branch : undefined,
+        followCurrentBranch: typeof args.branch !== 'string',
         search: typeof args.search === 'string' ? args.search : undefined,
-        fromEntrypoint: true,
+        fromAgentOpen: true,
       });
 
+      const branchLabel = payload.currentBranch ?? (payload.isDetachedHead ? 'HEAD (detached)' : 'HEAD');
       const summaryText = payload.activeRepo
-        ? `Opened Git Graph for ${payload.activeRepo.path} (branch: ${payload.currentBranch ?? 'HEAD'}, commits loaded: ${payload.commits.length}, uncommitted files: ${payload.uncommitted.totalCount}).`
+        ? `Opened Git Graph for ${payload.activeRepo.path} (current branch: ${branchLabel}, filter: ${payload.selectedBranch || 'all branches'}, commits loaded: ${payload.commits.length}, uncommitted files: ${payload.uncommitted.totalCount}).`
         : payload.workspacePath
-          ? `Opened Git Graph. Current workspace ${payload.workspacePath} is not a Git repository; ${payload.repos.length} local Git repositories are available in the switcher.`
-          : `Opened Git Graph. ${payload.repos.length} local Git repositories available.`;
+          ? `Opened Git Graph. Current conversation workspace ${payload.workspacePath} is not a Git repository.`
+          : `Opened Git Graph. Waiting for an active Antigravity conversation workspace to be synced.`;
 
       return {
         content: [{ type: 'text', text: summaryText }],
@@ -464,14 +526,25 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       const payload = await buildGraphPayload({
         repoPath: typeof args.repoPath === 'string' ? args.repoPath : undefined,
         branch: typeof args.branch === 'string' ? args.branch : undefined,
+        followCurrentBranch: typeof args.followCurrentBranch === 'boolean' ? args.followCurrentBranch : undefined,
         search: typeof args.search === 'string' ? args.search : undefined,
         skip: typeof args.skip === 'number' ? args.skip : 0,
         limit: typeof args.limit === 'number' ? args.limit : 80,
-        fromEntrypoint: false,
+        fromAgentOpen: false,
       });
       return {
         content: [{ type: 'text', text: `Loaded ${payload.commits.length} commits.` }],
         structuredContent: payload as unknown as Record<string, unknown>,
+      };
+    }
+
+    if (name === 'git_get_status_fingerprint') {
+      const result = await buildStatusFingerprint(
+        typeof args.repoPath === 'string' ? args.repoPath : undefined
+      );
+      return {
+        content: [{ type: 'text', text: `Fingerprint: ${result.fingerprint}` }],
+        structuredContent: result as unknown as Record<string, unknown>,
       };
     }
 
@@ -509,45 +582,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return {
         content: [{ type: 'text', text: `Diff for ${filePath}: +${diff.additions} -${diff.deletions}` }],
         structuredContent: diff as unknown as Record<string, unknown>,
-      };
-    }
-
-    if (name === 'git_manage_repos') {
-      const action = String(args.action ?? 'list');
-      const targetPath = typeof args.path === 'string' ? args.path.trim() : '';
-      let message = '';
-
-      if (action === 'add_scan_root' && targetPath) {
-        if (!fs.existsSync(targetPath)) {
-          throw new Error(`目录不存在: ${targetPath}`);
-        }
-        store.addScanRoot(targetPath);
-        message = `已添加扫描目录: ${targetPath}`;
-      } else if (action === 'remove_scan_root' && targetPath) {
-        store.removeScanRoot(targetPath);
-        message = `已移除扫描目录: ${targetPath}`;
-      } else if (action === 'add_repo' && targetPath) {
-        const top = await resolveGitTopLevel(targetPath);
-        if (!top) {
-          throw new Error(`该路径不是有效的 Git 仓库: ${targetPath}`);
-        }
-        store.addCustomRepo(top);
-        store.setLastRepo(top);
-        message = `已添加并切换到仓库: ${top}`;
-      }
-
-      const workspacePath = await detectWorkspacePath();
-      const workspaceGitRoot = workspacePath ? await resolveGitTopLevel(workspacePath) : null;
-      const repos = store.discoverRepos(workspaceGitRoot);
-      const scanRoots = store.getScanRoots();
-
-      return {
-        content: [{ type: 'text', text: message || `Found ${repos.length} repositories.` }],
-        structuredContent: {
-          repos,
-          scanRoots,
-          message,
-        },
       };
     }
 

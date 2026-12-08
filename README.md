@@ -10,7 +10,8 @@ Inspired by `vscode-git-graph` and `dsh-dev-git-graph`, designed specifically fo
 
 ## Features
 
-- **Workspace-First Binding**: Automatically binds to the active Antigravity conversation workspace (via MCP `roots/list` and agent-supplied workspace path), with optional multi-repo scan roots & custom repo switching.
+- **Conversation-Synced Auto-Binding**: Automatically tracks the active Antigravity conversation's workspace and currently checked-out branch via plugin lifecycle hooks (`SessionStart` / `PreInvocation`) and agent context—no manual repo path entry or directory scanning required.
+- **Live Silent Refresh**: Lightweight background polling (~3s + window focus) detects branch switches, new commits, and uncommitted edits made during your conversation and refreshes the graph and open uncommitted diffs automatically.
 - **Colorful Commit DAG Graph**: Smooth SVG branch lanes, merge/branch curves, `HEAD`, local/remote branch & tag pills, branch filtering, keyword search (message / hash / author / ref), and incremental pagination.
 - **Pinned Uncommitted Changes**: Displays staged, unstaged, and untracked files right at the top of the graph—click any file (including brand-new untracked files) to inspect its diff immediately.
 - **Resizable Split Layout**: Drag the divider between the Commit Graph (top) and Commit Details + Changed Files list (bottom), with `A/M/D/R` status badges and `+add / -del` line stats.
@@ -56,13 +57,13 @@ Antigravity automatically discovers plugins under `~/.gemini/config/plugins/<nam
 
 ## Usage
 
-1. **Side Pane Menu**: Click **`+`** in the Antigravity right side pane and select **Git Graph**.
+1. **Side Pane Menu**: Click **`+`** in the Antigravity right side pane and select **Git Graph**—it automatically opens on the current conversation's repository and checked-out branch.
 2. **From Chat**: Ask Antigravity *"Open Git Graph"*—the bundled `git-graph` skill passes your active project directory directly to the panel.
 3. **Inspect & Attach**:
+   - Use the branch dropdown to switch between the **current branch** (default, auto-following branch switches), **All Branches**, or any other local/remote branch.
    - Click **Uncommitted Changes** or any commit row to inspect full metadata and changed files.
    - Click any file to open the **Unified / Split** diff viewer.
    - Click **📎 Attach** to attach the selected commit or file diff to your next chat message.
-   - Click **⚙** in the toolbar to add optional scan directories or open any custom local Git repository.
 
 ---
 
@@ -72,6 +73,9 @@ Antigravity automatically discovers plugins under `~/.gemini/config/plugins/<nam
 git-graph/
 ├── plugin.json              # Antigravity plugin manifest
 ├── mcp_config.json          # Stdio MCP server configuration
+├── hooks.json               # Lifecycle hooks syncing active conversation workspace
+├── hooks/
+│   └── sync-workspace.mjs   # Lightweight cross-platform workspace sync script
 ├── assets/logo.svg          # Plugin icon
 ├── skills/git-graph/
 │   └── SKILL.md             # Agent skill for opening Git Graph on current workspace
@@ -79,8 +83,8 @@ git-graph/
 │   ├── shared/types.ts      # Shared TypeScript contracts
 │   ├── server/
 │   │   ├── index.ts         # MCP server (ui:// resource + open_git_graph + app-only read tools)
-│   │   ├── git.ts           # Read-only Git command runner & unified diff parser
-│   │   └── state.ts         # Persistent scan roots & repo discovery (${PLUGIN_DATA})
+│   │   ├── git.ts           # Read-only Git command runner, fingerprint & unified diff parser
+│   │   └── state.ts         # Active conversation workspace store (${PLUGIN_DATA})
 │   └── ui/
 │       ├── App.tsx          # MCP App SDK bridge, split layout & context attachment
 │       ├── components/      # Toolbar, CommitGraph (SVG DAG), CommitDetail, DiffViewer

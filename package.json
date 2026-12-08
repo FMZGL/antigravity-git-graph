@@ -1,6 +1,6 @@
 {
   "name": "antigravity-git-graph",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Read-only interactive Git Graph & Diff viewer MCP App plugin for Google Antigravity",
   "license": "MIT",
   "homepage": "https://github.com/FMZGL/antigravity-git-graph",
