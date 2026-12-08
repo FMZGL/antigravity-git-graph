@@ -1,0 +1,15 @@
+{
+  "name": "git-graph",
+  "displayName": "Git Graph",
+  "version": "1.0.0",
+  "author": "zhangtf",
+  "homepage": "https://github.com/FMZGL/antigravity-git-graph",
+  "repository": "https://github.com/FMZGL/antigravity-git-graph",
+  "description": "Read-only interactive Git branch DAG graph and Commit Diff reviewer for the Antigravity side pane, with Unified/Split diffs and one-click chat context attachment.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开当前项目的 Git Graph 查看分支和提交历史",
+    "打开 Git Graph 看看我刚才未提交的改动",
+    "Open Git Graph for the current repository"
+  ]
+}
