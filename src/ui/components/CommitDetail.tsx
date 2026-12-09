@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { ChangedFile, CommitDetail as CommitDetailType, UncommittedDetail } from '../../shared/types';
+import { FileTreeSection } from './FileTree';
 
 interface CommitDetailProps {
   mode: 'commit' | 'uncommitted';
@@ -14,16 +15,6 @@ interface CommitDetailProps {
   onClose: () => void;
 }
 
-function splitFilePath(fullPath: string): { base: string; dir: string } {
-  const normalized = fullPath.replace(/\\/g, '/');
-  const idx = normalized.lastIndexOf('/');
-  if (idx === -1) return { base: normalized, dir: '' };
-  return {
-    base: normalized.slice(idx + 1),
-    dir: normalized.slice(0, idx),
-  };
-}
-
 function formatFullDate(isoOrUnix: string | number): string {
   const d = typeof isoOrUnix === 'number' ? new Date(isoOrUnix * 1000) : new Date(isoOrUnix);
   if (Number.isNaN(d.getTime())) return String(isoOrUnix);
@@ -36,37 +27,6 @@ function formatFullDate(isoOrUnix: string | number): string {
     hour12: false,
   });
 }
-
-const FileItem: React.FC<{
-  file: ChangedFile;
-  onClick: () => void;
-}> = ({ file, onClick }) => {
-  const { base, dir } = splitFilePath(file.path);
-  return (
-    <div className="file-row" onClick={onClick} title={`点击查看 ${file.path} 的 Diff`}>
-      <span className={`status-badge status-${file.status}`}>{file.status}</span>
-      <div className="file-name-wrap">
-        <span className="file-basename">{base}</span>
-        {file.oldPath && <span className="file-dirpath">← {file.oldPath}</span>}
-        {!file.oldPath && dir && <span className="file-dirpath">{dir}</span>}
-      </div>
-      <div className="file-stats">
-        {file.isBinary ? (
-          <span style={{ color: 'var(--text-tertiary)' }}>Binary</span>
-        ) : (
-          <>
-            {file.additions !== null && file.additions > 0 && (
-              <span className="stat-add">+{file.additions}</span>
-            )}
-            {file.deletions !== null && file.deletions > 0 && (
-              <span className="stat-del">-{file.deletions}</span>
-            )}
-          </>
-        )}
-      </div>
-    </div>
-  );
-};
 
 export const CommitDetail: React.FC<CommitDetailProps> = ({
   mode,
@@ -135,54 +95,30 @@ export const CommitDetail: React.FC<CommitDetailProps> = ({
 
         <div className="detail-scroll">
           {uncommittedDetail.staged.length > 0 && (
-            <div>
-              <div className="file-section-title">
-                <span>已暂存（Staged · {uncommittedDetail.staged.length}）</span>
-              </div>
-              <div className="file-list">
-                {uncommittedDetail.staged.map((f) => (
-                  <FileItem
-                    key={`staged-${f.path}`}
-                    file={f}
-                    onClick={() => onSelectFile(f, 'staged')}
-                  />
-                ))}
-              </div>
-            </div>
+            <FileTreeSection
+              title={`已暂存（Staged · ${uncommittedDetail.staged.length}）`}
+              files={uncommittedDetail.staged}
+              resetKey="uncommitted:staged"
+              onSelectFile={(f) => onSelectFile(f, 'staged')}
+            />
           )}
 
           {uncommittedDetail.unstaged.length > 0 && (
-            <div>
-              <div className="file-section-title">
-                <span>未暂存修改（Unstaged · {uncommittedDetail.unstaged.length}）</span>
-              </div>
-              <div className="file-list">
-                {uncommittedDetail.unstaged.map((f) => (
-                  <FileItem
-                    key={`unstaged-${f.path}`}
-                    file={f}
-                    onClick={() => onSelectFile(f, 'unstaged')}
-                  />
-                ))}
-              </div>
-            </div>
+            <FileTreeSection
+              title={`未暂存修改（Unstaged · ${uncommittedDetail.unstaged.length}）`}
+              files={uncommittedDetail.unstaged}
+              resetKey="uncommitted:unstaged"
+              onSelectFile={(f) => onSelectFile(f, 'unstaged')}
+            />
           )}
 
           {uncommittedDetail.untracked.length > 0 && (
-            <div>
-              <div className="file-section-title">
-                <span>未跟踪新文件（Untracked · {uncommittedDetail.untracked.length}）</span>
-              </div>
-              <div className="file-list">
-                {uncommittedDetail.untracked.map((f) => (
-                  <FileItem
-                    key={`untracked-${f.path}`}
-                    file={f}
-                    onClick={() => onSelectFile(f, 'untracked')}
-                  />
-                ))}
-              </div>
-            </div>
+            <FileTreeSection
+              title={`未跟踪新文件（Untracked · ${uncommittedDetail.untracked.length}）`}
+              files={uncommittedDetail.untracked}
+              resetKey="uncommitted:untracked"
+              onSelectFile={(f) => onSelectFile(f, 'untracked')}
+            />
           )}
 
           {total === 0 && <div className="loading-bar">当前工作区干净，没有未提交改动</div>}
@@ -250,20 +186,12 @@ export const CommitDetail: React.FC<CommitDetailProps> = ({
           </div>
         </div>
 
-        <div>
-          <div className="file-section-title">
-            <span>改动文件（{commitDetail.files.length} 个 · 点击查看红绿 Diff）</span>
-          </div>
-          <div className="file-list">
-            {commitDetail.files.map((f) => (
-              <FileItem
-                key={`${f.status}-${f.path}`}
-                file={f}
-                onClick={() => onSelectFile(f, 'commit')}
-              />
-            ))}
-          </div>
-        </div>
+        <FileTreeSection
+          title={`改动文件（${commitDetail.files.length} 个 · 点击目录展开，点击文件看 Diff）`}
+          files={commitDetail.files}
+          resetKey={`commit:${commitDetail.hash}`}
+          onSelectFile={(f) => onSelectFile(f, 'commit')}
+        />
       </div>
     </div>
   );
