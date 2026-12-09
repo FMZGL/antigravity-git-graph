@@ -26,6 +26,18 @@ function samePath(a: string | null | undefined, b: string | null | undefined): b
   return a.toLowerCase() === b.toLowerCase();
 }
 
+function sameRepoList(
+  a: GraphPayload['repos'] | undefined,
+  b: GraphPayload['repos'] | undefined
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!samePath(a[i].path, b[i].path) || a[i].name !== b[i].name) return false;
+  }
+  return true;
+}
+
 export default function App() {
   const appRef = useRef<McpApp | null>(null);
   const connectedRef = useRef(false);
@@ -56,6 +68,7 @@ export default function App() {
   const syncStateRef = useRef({
     activeRepoPath: null as string | null,
     workspacePath: null as string | null,
+    repos: [] as GraphPayload['repos'],
     fingerprint: null as string | null,
     selectedBranch: '',
     followCurrentBranch: true,
@@ -71,6 +84,7 @@ export default function App() {
   syncStateRef.current = {
     activeRepoPath: graph?.activeRepo?.path ?? null,
     workspacePath: graph?.workspacePath ?? null,
+    repos: graph?.repos ?? [],
     fingerprint: graph?.fingerprint ?? null,
     selectedBranch: graph?.selectedBranch ?? '',
     followCurrentBranch: graph?.followCurrentBranch ?? true,
@@ -319,6 +333,19 @@ export default function App() {
             // File may have been staged/committed/deleted; keep view non-disruptive
           }
         }
+      } else if (!sameRepoList(fp.workspaceRepos, state.repos)) {
+        // Silently keep recent Antigravity conversation repo options fresh without changing the pinned active repo
+        setGraph((prev) => {
+          if (!prev) return prev;
+          const updatedActive = prev.activeRepo
+            ? fp.workspaceRepos.find((r) => samePath(r.path, prev.activeRepo?.path)) ?? prev.activeRepo
+            : null;
+          return {
+            ...prev,
+            repos: fp.workspaceRepos,
+            activeRepo: updatedActive,
+          };
+        });
       }
     } catch {
       // Silent check never interrupts the user with transient errors

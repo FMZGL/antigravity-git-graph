@@ -34,20 +34,25 @@ export const Toolbar: React.FC<ToolbarProps> = ({
 }) => {
   const localBranches = branches.filter((b) => !b.isRemote);
   const remoteBranches = branches.filter((b) => b.isRemote);
-  const hasMultiWorkspaceRepos = repos.length > 1;
+  const showRepoDropdown = repos.length > 1 || (!activeRepo && repos.length > 0);
   const hasUnbornCurrentBranch =
     Boolean(currentBranch) && !localBranches.some((b) => b.name === currentBranch);
 
   return (
     <div className="toolbar">
       <div className="toolbar-group">
-        {hasMultiWorkspaceRepos ? (
+        {showRepoDropdown ? (
           <select
             className="toolbar-select repo-select"
             value={activeRepo?.path ?? ''}
             onChange={(e) => e.target.value && onSelectRepo(e.target.value)}
-            title={activeRepo?.path ?? '当前对话包含多个工作区仓库'}
+            title={
+              activeRepo
+                ? `当前面板锁定仓库：${activeRepo.path}（可切换其他近期 Antigravity 对话仓库）`
+                : '选择近期 Antigravity 对话仓库'
+            }
           >
+            {!activeRepo && <option value="">选择近期对话仓库...</option>}
             {repos.map((r) => (
               <option key={r.path} value={r.path}>
                 {r.name}

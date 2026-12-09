@@ -103,40 +103,96 @@ server.setNotificationHandler(RootsListChangedNotificationSchema, async () => {
   await queryMcpRoots();
 });
 
+const MAX_RECENT_GIT_REPOS = 10;
+
+function disambiguateRepoNames(repos: RepoEntry[]): RepoEntry[] {
+  const counts = new Map<string, number>();
+  for (const r of repos) {
+    const base = path.basename(r.path) || r.path;
+    const key = process.platform === 'win32' ? base.toLowerCase() : base;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return repos.map((r) => {
+    const base = path.basename(r.path) || r.path;
+    const key = process.platform === 'win32' ? base.toLowerCase() : base;
+    if ((counts.get(key) ?? 0) > 1) {
+      const parentName = path.basename(path.dirname(r.path));
+      return {
+        ...r,
+        name: parentName ? `${base} (${parentName})` : r.path,
+      };
+    }
+    return { ...r, name: base };
+  });
+}
+
+function ensureRepoIncluded(repos: RepoEntry[], repoPath: string, isWorkspace = true): RepoEntry[] {
+  const next = [...repos];
+  if (!next.some((r) => sameFsPath(r.path, repoPath))) {
+    next.unshift({
+      name: path.basename(repoPath) || repoPath,
+      path: repoPath,
+      isWorkspace,
+    });
+  }
+  return disambiguateRepoNames(next);
+}
+
 async function resolveConversationWorkspaces(): Promise<{
   primaryWorkspacePath: string | null;
-  workspacePaths: string[];
-  workspaceRepos: RepoEntry[];
+  activeRepos: RepoEntry[];
+  recentRepos: RepoEntry[];
 }> {
   // 1. Prefer live Antigravity conversation workspace recorded by plugin hooks or open_git_graph
   const hookRecord = workspaceStore.readActiveWorkspace();
-  let workspacePaths = (hookRecord?.workspacePaths ?? []).filter((p) => fs.existsSync(p));
+  let activeWorkspacePaths = (hookRecord?.workspacePaths ?? []).filter((p) => fs.existsSync(p));
 
-  // 2. Fallback to MCP roots/list if host exposes roots and no hook record exists yet
-  if (workspacePaths.length === 0) {
-    workspacePaths = await queryMcpRoots();
+  // 2. Fallback to MCP roots/list if host exposes roots and no active hook record exists yet
+  if (activeWorkspacePaths.length === 0) {
+    activeWorkspacePaths = await queryMcpRoots();
   }
 
-  const workspaceRepos: RepoEntry[] = [];
-  const seenRepoKeys = new Set<string>();
-
-  for (const wp of workspacePaths) {
+  const activeRepos: RepoEntry[] = [];
+  const activeKeySet = new Set<string>();
+  for (const wp of activeWorkspacePaths) {
     const top = await resolveGitTopLevel(wp);
     if (!top) continue;
     const key = process.platform === 'win32' ? top.toLowerCase() : top;
-    if (seenRepoKeys.has(key)) continue;
-    seenRepoKeys.add(key);
-    workspaceRepos.push({
+    if (activeKeySet.has(key)) continue;
+    activeKeySet.add(key);
+    activeRepos.push({
       name: path.basename(top) || top,
       path: top,
       isWorkspace: true,
     });
   }
 
+  // Build deduplicated list of recent Antigravity conversation Git repos (up to MAX_RECENT_GIT_REPOS)
+  const candidateRecentPaths = dedupeFsPaths([
+    ...activeWorkspacePaths,
+    ...(hookRecord?.recentWorkspaces ?? []),
+  ]).filter((p) => fs.existsSync(p));
+
+  const recentRepos: RepoEntry[] = [];
+  const seenRecentKeys = new Set<string>();
+  for (const wp of candidateRecentPaths) {
+    if (recentRepos.length >= MAX_RECENT_GIT_REPOS) break;
+    const top = await resolveGitTopLevel(wp);
+    if (!top) continue;
+    const key = process.platform === 'win32' ? top.toLowerCase() : top;
+    if (seenRecentKeys.has(key)) continue;
+    seenRecentKeys.add(key);
+    recentRepos.push({
+      name: path.basename(top) || top,
+      path: top,
+      isWorkspace: activeKeySet.has(key),
+    });
+  }
+
   return {
-    primaryWorkspacePath: workspacePaths[0] ?? null,
-    workspacePaths,
-    workspaceRepos,
+    primaryWorkspacePath: activeWorkspacePaths[0] ?? null,
+    activeRepos: disambiguateRepoNames(activeRepos),
+    recentRepos: disambiguateRepoNames(recentRepos),
   };
 }
 
@@ -185,7 +241,7 @@ async function buildGraphPayload(args: {
     }
   }
 
-  const { primaryWorkspacePath, workspaceRepos } = await resolveConversationWorkspaces();
+  const { primaryWorkspacePath, activeRepos, recentRepos } = await resolveConversationWorkspaces();
 
   let targetRepoPath: string | null = null;
   let effectiveWorkspacePath: string | null = primaryWorkspacePath;
@@ -199,23 +255,16 @@ async function buildGraphPayload(args: {
         effectiveWorkspacePath = normalizedExplicit;
       }
     } else {
-      return emptyPayload(normalizedExplicit, workspaceRepos);
+      return emptyPayload(normalizedExplicit, recentRepos);
     }
-  } else if (workspaceRepos.length > 0) {
-    targetRepoPath = workspaceRepos[0].path;
+  } else if (activeRepos.length > 0) {
+    targetRepoPath = activeRepos[0].path;
   } else {
-    return emptyPayload(primaryWorkspacePath, []);
+    return emptyPayload(primaryWorkspacePath, recentRepos);
   }
 
-  // Ensure targetRepoPath is listed in repos (for multi-workspace selector when > 1)
-  const repos = [...workspaceRepos];
-  if (!repos.some((r) => sameFsPath(r.path, targetRepoPath!))) {
-    repos.unshift({
-      name: path.basename(targetRepoPath) || targetRepoPath,
-      path: targetRepoPath,
-      isWorkspace: true,
-    });
-  }
+  // Ensure targetRepoPath is listed in repos (with disambiguated display names)
+  const repos = ensureRepoIncluded(recentRepos, targetRepoPath, true);
 
   const activeRepo = repos.find((r) => sameFsPath(r.path, targetRepoPath!)) ?? {
     name: path.basename(targetRepoPath) || targetRepoPath,
@@ -274,15 +323,19 @@ async function buildGraphPayload(args: {
 }
 
 async function buildStatusFingerprint(requestedRepoPath?: string): Promise<StatusFingerprintResult> {
-  const { primaryWorkspacePath, workspaceRepos } = await resolveConversationWorkspaces();
+  const { primaryWorkspacePath, activeRepos, recentRepos } = await resolveConversationWorkspaces();
 
+  // Strict per-panel pinning:
+  // Once a panel is bound to a repo (requestedRepoPath), NEVER hijack it to another conversation's repo.
+  // Only fall back to the latest active conversation repo when the panel is currently unbound.
   let activeRepoPath: string | null = null;
-  if (requestedRepoPath && workspaceRepos.some((r) => sameFsPath(r.path, requestedRepoPath))) {
-    // Keep user's selection within a multi-workspace conversation
-    activeRepoPath = workspaceRepos.find((r) => sameFsPath(r.path, requestedRepoPath))!.path;
-  } else if (workspaceRepos.length > 0) {
-    // Automatically switch when active Antigravity conversation switches to another repo
-    activeRepoPath = workspaceRepos[0].path;
+  if (requestedRepoPath && requestedRepoPath.trim()) {
+    const pinnedTop = await resolveGitTopLevel(requestedRepoPath.trim());
+    if (pinnedTop) {
+      activeRepoPath = pinnedTop;
+    }
+  } else if (activeRepos.length > 0) {
+    activeRepoPath = activeRepos[0].path;
   }
 
   if (!activeRepoPath) {
@@ -295,11 +348,13 @@ async function buildStatusFingerprint(requestedRepoPath?: string): Promise<Statu
       headHash: null,
       uncommittedCount: 0,
       fingerprint: `empty:${primaryWorkspacePath ?? 'none'}`,
-      workspaceRepos: [],
+      workspaceRepos: recentRepos,
     };
   }
 
   const fp = await getRepoFingerprint(activeRepoPath);
+  const workspaceRepos = ensureRepoIncluded(recentRepos, activeRepoPath, false);
+
   return {
     workspacePath: primaryWorkspacePath,
     workspaceIsGit: true,

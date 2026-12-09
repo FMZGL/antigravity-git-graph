@@ -4,10 +4,13 @@ import path from 'node:path';
 export interface ActiveWorkspaceRecord {
   conversationId: string | null;
   workspacePaths: string[];
+  recentWorkspaces: string[];
   cwd: string | null;
   source: string;
   updatedAt: number;
 }
+
+const MAX_RECENT_WORKSPACES = 24;
 
 export function normalizeFsPath(p: string): string {
   const resolved = path.resolve(p);
@@ -58,10 +61,19 @@ export class WorkspaceContextStore {
       if (workspacePaths.length === 0 && cwd) {
         workspacePaths.push(cwd);
       }
-      if (workspacePaths.length === 0) return null;
+      const rawRecent = Array.isArray(raw.recentWorkspaces)
+        ? raw.recentWorkspaces.filter((p): p is string => typeof p === 'string')
+        : [];
+      const recentWorkspaces = dedupeFsPaths([...workspacePaths, ...rawRecent]).slice(
+        0,
+        MAX_RECENT_WORKSPACES
+      );
+
+      if (workspacePaths.length === 0 && recentWorkspaces.length === 0) return null;
       return {
         conversationId: typeof raw.conversationId === 'string' ? raw.conversationId : null,
         workspacePaths,
+        recentWorkspaces,
         cwd,
         source: typeof raw.source === 'string' ? raw.source : 'unknown',
         updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : 0,
@@ -76,9 +88,15 @@ export class WorkspaceContextStore {
     if (workspacePaths.length === 0) return;
 
     const existing = this.readActiveWorkspace();
+    const recentWorkspaces = dedupeFsPaths([
+      ...workspacePaths,
+      ...(existing?.recentWorkspaces ?? []),
+    ]).slice(0, MAX_RECENT_WORKSPACES);
+
     const record: ActiveWorkspaceRecord = {
       conversationId: existing?.conversationId ?? null,
       workspacePaths,
+      recentWorkspaces,
       cwd: workspacePaths[0],
       source,
       updatedAt: Date.now(),
